@@ -58,6 +58,7 @@
 #include "producer_diag.hpp"     // R300g1 (Dom, T1.16)
 #include "producer_gpu_timers.hpp"   // R300h (Dom, T1.16)
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
+#include "pass_values.hpp"   // R422 (0.6.1): a pass's own tuning values (SkinStrength2 etc.). Nothing unless such a line is set
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
@@ -620,6 +621,20 @@ void r315_note(int on, unsigned long long fires)
 // pair is known right. The fallback verdict is therefore the evaluate route (today's path).
 enum { R315_WINDOW = 0, R315_TAIL = 1, R315_EVALUATE = 2 };
 static std::atomic<int> g_r315_phase{R315_WINDOW};
+// R436b: the path-tracing vectors are in force (dllmain says so every frame). The source is then a buffer the game
+// does not declare to DLSS: the copy at the DLSS call takes the DECLARED buffer, the lane refuses it, and it can
+// neither deliver nor be the judge's reference. The tail of the frame carries the vectors and no window opens.
+// R436e: dllmain SAYS it each frame (g_r436_tail_in); stream_on_finish_effects takes it and clears it at its top, so a
+// frame in which dllmain did not pass by (tags, no table) is a frame without it. g_r436_tail is what was taken, for
+// the consumer's own check on the bridge thread.
+static std::atomic<bool> g_r436_tail{false};
+static std::atomic<bool> g_r436_tail_in{false};
+void set_mvec_tail_only(bool on) { g_r436_tail_in.store(on, std::memory_order_relaxed); }
+// R436d: Ray Reconstruction is running and its two-channel vector texture is not in the census yet (the census runs
+// every few seconds). The arm waits for it instead of laying the lane out for the four-channel buffer the game
+// declares: the lane is laid out once per launch. Bounded by pt_vectors' own timer; does not count as the arm's hold.
+static std::atomic<bool> g_r436_hold_in{false};   // R436e: said per frame and taken per frame, as g_r436_tail_in
+void set_mvec_arm_hold(bool on) { g_r436_hold_in.store(on, std::memory_order_relaxed); }
 // R323 (HistoryGate=1): dllmain's per-game-frame fact - did the game's own DLSS evaluate for this
 // frame (1), not (0), or is there no table on this title to tell (-1). Stamped on the seal's slot by
 // the producer; the consumer sends DLSSNR.Reset=1 on every pass for a frame without, and once more on
@@ -12104,6 +12119,7 @@ namespace {
         if (s.ds_heap != nullptr) { s.ds_heap->Release(); s.ds_heap = nullptr; }
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
+        mgpu::passvalues::release();   // R422: same point (it holds no object: its values are forgotten)
         // R216: same point, same reason.
         if (s.vr_pso_g != nullptr) { s.vr_pso_g->Release(); s.vr_pso_g = nullptr; }
         if (s.vr_pso   != nullptr) { s.vr_pso->Release();   s.vr_pso   = nullptr; }
@@ -14108,6 +14124,23 @@ namespace
         return s.structure_cap;
     }
 
+    // R422 (0.6.1): the tuning group as it is now (the panel moves it live) - what a pass with no value of its own
+    // gets while the group is on - and the one line the three CreateFeature sites call. With no per-pass line in
+    // mgpu.ini, any() is false and each call is one relaxed load.
+    static_assert(stream_state::MAX_PASSES == mgpu::passvalues::MAX_PASSES, "the per-pass values count passes as the stream does");
+    static mgpu::passvalues::group r422_group(const stream_state &s)
+    {
+        mgpu::passvalues::group g;
+        g.on = s.tuning_on;
+        g.tone = s.tone_strength; g.structure = r406_structure(s); g.skin = s.skin_strength; g.style = s.style;
+        g.automask = s.auto_mask;
+        return g;
+    }
+    static void r422_before_create(const stream_state &s, unsigned i)
+    {
+        if (mgpu::passvalues::any()) mgpu::passvalues::write(s.nr_params, i, r422_group(s));
+    }
+
     // R361: recreate pass 1's feature on the bridge thread (inside the open consume list, before the
     // frame's evaluates), when a live x1 <-> x2 switch changed its effective network. The old handle is
     // PARKED behind the stream fence (nrs_park_now's list, handle only) and released by nrs_tick_retired
@@ -14164,6 +14197,7 @@ namespace
         s.nr_params->Set("DLSSNR.Width",  (unsigned int)cw);
         s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
         s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)want);
+        r422_before_create(s, i);   // R422: the pass's own values at create too (nothing without such a key)
         arm_sentinel_set();
         unsigned long seh_code = 0ul;
         const NVSDK_NGX_Result rr = ngx_create_guarded((ngx_pf_create_seh_fn)s.nr_cre_v, s.nl,
@@ -14237,6 +14271,7 @@ namespace
             s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
             s.nr_preset_built[i] = r361_eff_preset(s, i, s.passes);   // R361
             if (s.nr_preset_any) s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)s.nr_preset_built[i]);   // R349: a recreated feature keeps its pass's hint
+            r422_before_create(s, i);   // R422: as the arm's create loop and R363's recreate
             unsigned long seh_code = 0ul;
             rr = ngx_create_guarded((ngx_pf_create_seh_fn)s.nrs_cre_v, s.nl,
                                     (NVSDK_NGX_Feature)NVSDK_NGX_Feature_Reserved18,
@@ -15578,6 +15613,9 @@ namespace
                 mgpu::diag::info("[MGPU][OURS][NRS] create-time block: Color/Output on the work scratch, "
                                  "subrects at the work extent (step 2)");
             }
+            // R422: a pass's own tuning values. Reads its keys itself, and what the block holds for them before anything
+            // writes them. With no per-pass line: nothing is read, nothing is written.
+            mgpu::passvalues::arm(s.nr_params, s.nr_built, 0u, r422_group(s));
             mgpu::residual::bind_create(s.nr_params);   // R316: no-op unless the module is on
             arm_sentinel_set();
             for (unsigned i = 0; i < s.nr_built; ++i)   // R350: nr_built (2 unless Passes=3 / 4), not the capacity
@@ -15606,6 +15644,7 @@ namespace
                 s.nr_preset_built[i] = r361_hint;
                 if (s.nr_preset_any)   // R349: the create-time hint, per feature
                     s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)r361_hint);
+                r422_before_create(s, i);   // R422: the pass's own values at create too (nothing without such a key)
                 const LARGE_INTEGER t0 = [] { LARGE_INTEGER v{}; QueryPerformanceCounter(&v); return v; }();
                 {
                     char am[200];
@@ -21133,6 +21172,15 @@ unsigned long long game_effects_frames()
 // must not re-pick a different buffer on its own after this - the ring is laid out.
 bool stream_producing() { return str().produced_a.load(std::memory_order_acquire) != 0ull; }
 
+// R436: what this arm's vector lane was laid out for (fmt 0: no vector lane). Game render thread, no lock: the three
+// are written at the arm on that thread (stream_on_finish_effects below) and stream_mvec_copy reads them the same way.
+void stream_mvec_lane(unsigned *w, unsigned *h, unsigned *fmt, bool *tail)
+{
+    const stream_state &s = str();
+    *w = s.mvec_w; *h = s.mvec_h; *fmt = (s.mvec_mode == 3) ? s.mvec_format : 0u;
+    *tail = (s.mvec2_off != 0);   // R436b: the copy at the tail of the frame exists on this arm (MVecBarrierSource=2)
+}
+
 void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                               unsigned long long rtv_handle,
                               unsigned long long depth_handle,
@@ -21259,6 +21307,23 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // (correct, the costlier route) until a new verdict on the new buffer, then the cheap route again.
     // The consumer's own compare stays as it was; this is the same re-open, issued where the change is
     // seen. Key absent / 1: mvec2_off is 0, one compare.
+    const bool r436_tail_now = g_r436_tail_in.exchange(false, std::memory_order_relaxed);   // R436e: this frame's word, or none
+    const bool r436_hold     = g_r436_hold_in.exchange(false, std::memory_order_relaxed);   // R436d / R436e
+    g_r436_tail.store(r436_tail_now, std::memory_order_relaxed);
+    mgpu::calibrator::set_vectors_in_pixels(r436_tail_now);   // R436f: the scale handed to the model with that texture is 1, 1
+    if (r436_tail_now && s.mvec2_off != 0 && mvec_handle != 0ull)
+    {   // R436b: see g_r436_tail. Run 1 of 2026-12-08: the window stayed open for a minute of gameplay with the
+        // DLSS-call copy refused on every frame (fmt 10 against a lane of fmt 34) - no vectors at all.
+        if (g_r315_phase.load(std::memory_order_relaxed) != R315_TAIL)
+        {
+            g_r315_phase.store(R315_TAIL, std::memory_order_relaxed);
+            mgpu::calibrator::set_eval_copy(0);
+            mgpu::diag::info("[MGPU][R436] the tail of the frame carries the vectors while the path-tracing vectors are in "
+                             "force: no copy at the DLSS call (it takes the buffer the game declares), no judge window.");
+        }
+        s.r315_judge_handle = mvec_handle;
+    }
+    else
     if (s.mvec2_off != 0 && mvec_handle != 0ull && s.r315_judge_handle != 0ull &&
         mvec_handle != s.r315_judge_handle && g_r315_phase.load(std::memory_order_relaxed) != R315_WINDOW)
     {
@@ -21586,13 +21651,13 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             mgpu::diag::warn(nv);
             s.mvec_mode = 1;
         }
-        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED))
+        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED || r436_hold))
         {
             // R280j: while the virtual-target module is deciding WITH EVIDENCE (a four-channel
             // candidate is being written, no source yet), the hold does not count: the decision
             // is coming and is bounded by the module's own give-up. A title with no such
             // candidate, a contract title and D3D11 never set this - their hold is as before.
-            if (!g_mvec_x_deciding.load(std::memory_order_relaxed)) ++s.mvec_arm_waits;
+            if (!g_mvec_x_deciding.load(std::memory_order_relaxed) && !r436_hold) ++s.mvec_arm_waits;
             s.hold_lane = 2;                      // R146: live, this frame
             if (!s.mvec_arm_logged)
             {
@@ -26181,6 +26246,7 @@ void stream_poll()
                     const unsigned long long pub = s.mvec_pub_handle.load(std::memory_order_relaxed);
                     const int ph = g_r315_phase.load(std::memory_order_relaxed);
                     if (ph != R315_WINDOW && pub != 0ull && s.r315_judge_handle != 0ull &&
+                        !g_r436_tail.load(std::memory_order_relaxed) &&   // R436b: no window while the path-tracing vectors are in force
                         (pub != s.r315_judge_handle || f >= s.r315_recheck_at))
                     {
                         g_r315_phase.store(R315_WINDOW, std::memory_order_relaxed);
@@ -27224,6 +27290,9 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.Style",                  s.style);
                         s.nr_params->Set("DLSSNR.UseAutoMask", s.auto_mask ? 1u : 0u);
                     }
+                    mgpu::passvalues::ui_take(s.nr_params, s.tuning_on);   // R437: the panel's box for a pass's own skin (one relaxed load unless it asked)
+                    if (mgpu::passvalues::any())   // R422: this pass's own values (SkinStrength2 etc.) after the group's, before the Set. lines
+                        mgpu::passvalues::write(s.nr_params, pi, r422_group(s));
                     // P6.2: whatever the ini named, verbatim, before every
                     // evaluate. Applied AFTER Intensity so a Set.DLSSNR.Intensity
                     // line deliberately wins - that is the escape hatch if the

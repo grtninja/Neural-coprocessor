@@ -233,6 +233,27 @@ unsigned long long g_r376_last_frame = 0xFFFFFFFFFFFFFFFFull;   // R376: the dep
 // fall back to accepting any handle and SAY SO in the log rather than
 // pretending we filtered.
 std::atomic<unsigned long long> g_sr_handle{0};
+// R436: the handles the game has created for Ray Reconstruction and not released (0 = a free slot), and the handle
+// of the last scene evaluate taken. Written on the game's NGX thread(s) only; atomics, no lock.
+//   - added at the create of a feature 13;
+//   - taken out at ReleaseFeature (before the real release, as R180 does), and at the create of ANOTHER feature
+//     that NGX hands the same handle value to - a released handle's value comes back (the latch's "reused" count);
+//   - the last-taken handle is cleared with it, so a released feature is never "the one being evaluated".
+std::atomic<unsigned long long> g_rr[4];
+std::atomic<unsigned long long> g_taken_handle{0};
+void rr_add(unsigned long long h)
+{
+    if (h == 0ull) return;
+    for (auto &s : g_rr) if (s.load(std::memory_order_relaxed) == h) return;
+    for (auto &s : g_rr) { unsigned long long z = 0ull; if (s.compare_exchange_strong(z, h, std::memory_order_relaxed)) return; }
+    g_rr[0].store(h, std::memory_order_relaxed);   // more than four live at once: the first slot gives way
+}
+void rr_remove(unsigned long long h)
+{
+    if (h == 0ull) return;
+    for (auto &s : g_rr) { unsigned long long e = h; (void)s.compare_exchange_strong(e, 0ull, std::memory_order_relaxed); }
+    unsigned long long t = h; (void)g_taken_handle.compare_exchange_strong(t, 0ull, std::memory_order_relaxed);
+}
 // ---- R300b / T1.10 MVEC COVERAGE (Dom; SceneHandleSet=1 only) ----
 // Measured on Starfield (his run C): the game creates and releases DLSS features while running
 // (creates=1..7). g_sr_handle is set at CREATE and never moved at RELEASE, so when the feature the game
@@ -699,6 +720,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
                     g_sr_handle.load(std::memory_order_relaxed)) ||
                    (r307_on && is_latched_scene_handle(hvv));   // R300b
         if (take && hsi >= 0) g_hs[hsi].taken.fetch_add(1, std::memory_order_relaxed);
+        if (take) g_taken_handle.store(hvv, std::memory_order_relaxed);   // R436: which scene feature the game is evaluating
 
         // Latch mode stops reading once it has a table with the fields that
         // matter. Live mode never stops, which is the whole point: a
@@ -865,6 +887,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_release(NVSDK_NGX_Handle *h)
         }
     }
     unlatch_scene_handle((unsigned long long)(uintptr_t)h);
+    rr_remove((unsigned long long)(uintptr_t)h);   // R436
 
     // R300b (SceneHandleSet=1 only): g_sr_handle must not outlive its feature. If the one just released was
     // it, move it to a scene feature that is still live (0 if none), never left on a dead handle.
@@ -1006,6 +1029,10 @@ static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
                           std::memory_order_relaxed);
         latch_scene_handle((unsigned long long)(uintptr_t)(*out));
         g_handle_known.store(true, std::memory_order_relaxed);
+        if ((unsigned int)id == FEATURE_ID_RAY_RECONSTRUCTION)   // R436
+            rr_add((unsigned long long)(uintptr_t)(*out));
+        else
+            rr_remove((unsigned long long)(uintptr_t)(*out));   // this handle value was a Ray Reconstruction feature's once
 
         // THE ONE PLACE THE CREATE FLAGS ARE GUARANTEED TO EXIST. Read here,
         // from the block the game just used, before anything else touches it.
@@ -1144,6 +1171,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_release11(NVSDK_NGX_Handle *h)
 {
     g_releases.fetch_add(1, std::memory_order_relaxed);
     unlatch_scene_handle((unsigned long long)(uintptr_t)h);
+    rr_remove((unsigned long long)(uintptr_t)h);   // R436
     if (g_real_release11 == nullptr)
     {
         HMODULE ngx = ngx_module();
@@ -2166,6 +2194,14 @@ int eval_copy_mode()
     return g_eval_copy_mode.load(std::memory_order_relaxed);
 }
 
+bool rr_running()   // R436: the scene evaluate last taken came from the Ray Reconstruction feature
+{
+    const unsigned long long t = g_taken_handle.load(std::memory_order_relaxed);
+    if (t == 0ull) return false;
+    for (const auto &s : g_rr) if (s.load(std::memory_order_relaxed) == t) return true;
+    return false;
+}
+
 unsigned long long eval_copies()   // R280o
 {
     return g_eval_copies.load(std::memory_order_relaxed);
@@ -2199,6 +2235,15 @@ void set_eval_copy(int mode)
 }
 
 bool g_scale_said = false;
+// R436f: the vectors in the lane are Ray Reconstruction's own two-channel texture (pt_vectors). Its numbers are
+// PIXELS of that texture - run 1b of 2026-12-08, the add-on's own readback: mean x +36.9 while the camera moved,
+// 0 at rest - while the scale the game declares (1707, 960 on that run) is for the four-channel buffer it hands NGX,
+// whose numbers are fractions of the frame. Handing the model that scale with this texture made every vector
+// 1707 / 960 times too long, and the neural frame strobed with the right buffer. So: scale 1, 1 while it is in force.
+// Said by gpu1_context once per frame from the producer (never left standing); read here on the bridge thread.
+std::atomic<bool> g_vec_pixels{false};
+bool g_scale_px_said = false;
+void set_vectors_in_pixels(bool on) { g_vec_pixels.store(on, std::memory_order_relaxed); }
 
 void override_scale(float &sx, float &sy)
 {
@@ -2208,6 +2253,23 @@ void override_scale(float &sx, float &sy)
     if (!read(t)) return;
     if ((t.have & KEY_MV_SCALE) == 0u) return;
     if (t.mv_scale_x == 0.0f || t.mv_scale_y == 0.0f) return;
+
+    if (g_vec_pixels.load(std::memory_order_relaxed))   // R436f
+    {
+        if (!g_scale_px_said)
+        {
+            g_scale_px_said = true;
+            char pl[360];
+            std::snprintf(pl, sizeof pl,
+                "[MGPU][R436] vector scale 1,1 while the path-tracing vectors are in force: Ray Reconstruction's "
+                "two-channel texture holds pixels of itself. The scale the game declares (%.4f,%.4f) is for the "
+                "four-channel buffer it hands NGX and is not applied to it.",
+                (double)t.mv_scale_x, (double)t.mv_scale_y);
+            mgpu::diag::info(pl);
+        }
+        sx = 1.0f; sy = 1.0f;
+        return;
+    }
 
     if (!g_scale_said)
     {
