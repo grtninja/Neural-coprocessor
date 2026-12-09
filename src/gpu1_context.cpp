@@ -58,8 +58,9 @@
 #include "producer_diag.hpp"     // R300g1 (Dom, T1.16)
 #include "producer_gpu_timers.hpp"   // R300h (Dom, T1.16)
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
-#include "pass_values.hpp"   // R422 (0.6.1): a pass's own tuning values (SkinStrength2 etc.). Nothing unless such a line is set
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
+#include "pass_values.hpp"    // R422: a pass's own tuning values (ToneStrength2 etc.). Off unless such a line exists
+#include "mv_validate.hpp"    // R440: the vectors validated against the game's pair of frames, and the wave (MVecValidate=1|2|3). Off without the key
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
@@ -621,20 +622,6 @@ void r315_note(int on, unsigned long long fires)
 // pair is known right. The fallback verdict is therefore the evaluate route (today's path).
 enum { R315_WINDOW = 0, R315_TAIL = 1, R315_EVALUATE = 2 };
 static std::atomic<int> g_r315_phase{R315_WINDOW};
-// R436b: the path-tracing vectors are in force (dllmain says so every frame). The source is then a buffer the game
-// does not declare to DLSS: the copy at the DLSS call takes the DECLARED buffer, the lane refuses it, and it can
-// neither deliver nor be the judge's reference. The tail of the frame carries the vectors and no window opens.
-// R436e: dllmain SAYS it each frame (g_r436_tail_in); stream_on_finish_effects takes it and clears it at its top, so a
-// frame in which dllmain did not pass by (tags, no table) is a frame without it. g_r436_tail is what was taken, for
-// the consumer's own check on the bridge thread.
-static std::atomic<bool> g_r436_tail{false};
-static std::atomic<bool> g_r436_tail_in{false};
-void set_mvec_tail_only(bool on) { g_r436_tail_in.store(on, std::memory_order_relaxed); }
-// R436d: Ray Reconstruction is running and its two-channel vector texture is not in the census yet (the census runs
-// every few seconds). The arm waits for it instead of laying the lane out for the four-channel buffer the game
-// declares: the lane is laid out once per launch. Bounded by pt_vectors' own timer; does not count as the arm's hold.
-static std::atomic<bool> g_r436_hold_in{false};   // R436e: said per frame and taken per frame, as g_r436_tail_in
-void set_mvec_arm_hold(bool on) { g_r436_hold_in.store(on, std::memory_order_relaxed); }
 // R323 (HistoryGate=1): dllmain's per-game-frame fact - did the game's own DLSS evaluate for this
 // frame (1), not (0), or is there no table on this title to tell (-1). Stamped on the seal's slot by
 // the producer; the consumer sends DLSSNR.Reset=1 on every pass for a frame without, and once more on
@@ -9987,6 +9974,11 @@ namespace
         unsigned nr_reset_mask = 0u;             // R363: Reset=1 on the first evaluate of each recreated pass
         unsigned nr_res_req_mask = 0u;           // R364: ui_set_resolution -> bridge thread, one bit per pass
         unsigned nr_res_want_mask = 0u;          // R364: the wanted state per pass (bit set = Residual)
+        // R441: a pass's own values from the panel (R422), handed to the bridge thread under cs like R364's masks
+        unsigned r441_req_mask = 0u;             // passes whose own values changed
+        unsigned r441_rebuild_mask = 0u;         // passes to rebuild after the change (a released slider, a button)
+        bool     r441_on[MAX_PASSES] = {};       // the panel's switch per pass
+        mgpu::passvalues::own r441_want[MAX_PASSES];
         void *nr_cre_v = nullptr;                // CreateFeature entry, stashed at arm for R361
         // R212: the foveated pass 2, read at arm. p2r_on false = the 0.2.5
         // chain, untouched. The region is in output pixels, multiples of 8.
@@ -10635,6 +10627,11 @@ namespace
         unsigned long long r315_window_at = 0;               // sealed frame the window opened at
         unsigned long long r315_judge_handle = 0;            // the published handle the verdict was for
         unsigned long long r315_recheck_at = 0;              // periodic re-open (sealed frame)
+        bool r442_guard = false;                             // R442 (MVecTailGuard=1): the tail copy is guarded by R443's signature and judged on gameplay frames only
+        unsigned r442_suspects = 0u, r442_ungated = 0u;
+        unsigned long long r444_stop_f = 0ull;              // R444 (MVecTailGuard=1): the stop after a wild move this window (R440's reading)
+        unsigned r444_after = 0u;                            // R444: judged frames after it
+        bool r444_said = false;                              // R444: the held line, once per window      // R442: signatures acted on; frames the judge did not count (no depth / no DLSS on the frame)
         unsigned long long r315_tail_delivered = 0;          // copies the tail delivered (TAIL phase)
         unsigned r315_decisions = 0;
         bool r315_fmt_said = false;
@@ -12120,6 +12117,7 @@ namespace {
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
         mgpu::passvalues::release();   // R422: same point (it holds no object: its values are forgotten)
+        mgpu::mvv::release();          // R440: same point, same reason
         // R216: same point, same reason.
         if (s.vr_pso_g != nullptr) { s.vr_pso_g->Release(); s.vr_pso_g = nullptr; }
         if (s.vr_pso   != nullptr) { s.vr_pso->Release();   s.vr_pso   = nullptr; }
@@ -14124,10 +14122,15 @@ namespace
         return s.structure_cap;
     }
 
-    // R422 (0.6.1): the tuning group as it is now (the panel moves it live) - what a pass with no value of its own
-    // gets while the group is on - and the one line the three CreateFeature sites call. With no per-pass line in
-    // mgpu.ini, any() is false and each call is one relaxed load.
-    static_assert(stream_state::MAX_PASSES == mgpu::passvalues::MAX_PASSES, "the per-pass values count passes as the stream does");
+    // ---- R422: a pass's own tuning values (pass_values.cpp) --------------------------------------
+    // The module holds no type of this file. What is here is the stream's tuning group carried across as
+    // plain data, and the one call that every CreateFeature site makes. With no per-pass line in mgpu.ini
+    // (ToneStrength2, SkinStrength2 ...) each call site is one relaxed load.
+    static_assert(stream_state::MAX_PASSES == mgpu::passvalues::MAX_PASSES,
+                  "the per-pass values count passes as the stream does");
+
+    // R422: the tuning group as it is now (the panel moves it live): what a pass with no value of its own gets
+    // while the group is on.
     static mgpu::passvalues::group r422_group(const stream_state &s)
     {
         mgpu::passvalues::group g;
@@ -14136,7 +14139,10 @@ namespace
         g.automask = s.auto_mask;
         return g;
     }
-    static void r422_before_create(const stream_state &s, unsigned i)
+
+    // R422: what pass i's CreateFeature is handed besides the stream's own values. One line at each of the
+    // three create sites (the arm's loop, R363's recreate, the NRScale recreate). Nothing without the key.
+    static void r4_before_create(const stream_state &s, unsigned i)
     {
         if (mgpu::passvalues::any()) mgpu::passvalues::write(s.nr_params, i, r422_group(s));
     }
@@ -14197,7 +14203,7 @@ namespace
         s.nr_params->Set("DLSSNR.Width",  (unsigned int)cw);
         s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
         s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)want);
-        r422_before_create(s, i);   // R422: the pass's own values at create too (nothing without such a key)
+        r4_before_create(s, i);   // R422: the pass's own values at create too (nothing without the key)
         arm_sentinel_set();
         unsigned long seh_code = 0ul;
         const NVSDK_NGX_Result rr = ngx_create_guarded((ngx_pf_create_seh_fn)s.nr_cre_v, s.nl,
@@ -14219,6 +14225,7 @@ namespace
                      i + 1u, why, was, want, cw, chh,
                      (fq.QuadPart > 0) ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0);
             mgpu::diag::info(l);
+            mgpu::mvv::pass_rebuilt();   // R440: a landed calibrator judges again (one relaxed load without the key)
         }
         else
         {
@@ -14271,7 +14278,7 @@ namespace
             s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
             s.nr_preset_built[i] = r361_eff_preset(s, i, s.passes);   // R361
             if (s.nr_preset_any) s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)s.nr_preset_built[i]);   // R349: a recreated feature keeps its pass's hint
-            r422_before_create(s, i);   // R422: as the arm's create loop and R363's recreate
+            r4_before_create(s, i);   // R422: as the arm's create loop and R363's recreate
             unsigned long seh_code = 0ul;
             rr = ngx_create_guarded((ngx_pf_create_seh_fn)s.nrs_cre_v, s.nl,
                                     (NVSDK_NGX_Feature)NVSDK_NGX_Feature_Reserved18,
@@ -14942,6 +14949,7 @@ namespace
         // variant at all.
         // P7.9: read once at arm; the panel drives them live afterwards.
         s.tuning_on          = ini_read_flag("Tuning");
+        s.r442_guard         = ini_read_flag("MVecTailGuard");   // R442: absent = the 0.6.0 judge as it is
         s.tone_strength      = ini_read_float("ToneStrength",      1.0f);
         s.structure_strength = ini_read_float("StructureStrength", 1.0f);
         s.structure_cap      = ini_read_float("StructureCap",      1.0f);   // R406a: 0 = no cap
@@ -15357,6 +15365,15 @@ namespace
             (void)mgpu::residual::arm(ndev, s.width, s.height, nrfmt, s.nr_built,
                                       s.nrs_on, rsd_rw, rsd_rh, rsd_why, ini_read_srgb_input());
         }
+        // R440: the vectors validated against the game's pair of frames, and the wave. Reads MVecValidate itself:
+        // no line or 0 = nothing is built. Needs the vector lane (MVec=3 armed); never fails the arm.
+        if (SUCCEEDED(h) && s.mvec_mode == 3 && s.mvec_w != 0u && s.mvec_h != 0u)
+        {
+            mgpu::mvv::arm_info mvi;
+            mvi.dev = ndev; mvi.W = s.width; mvi.H = s.height; mvi.mw = s.mvec_w; mvi.mh = s.mvec_h;
+            mvi.mv_fmt = (DXGI_FORMAT)s.mvec_format; mvi.colour_fmt = (DXGI_FORMAT)s.format;
+            (void)mgpu::mvv::arm(mvi);
+        }
         // R341: DLSS Frame Generation on the neural card. Reads FrameGen itself; absent = nothing.
         if (SUCCEEDED(h))
         {
@@ -15613,9 +15630,10 @@ namespace
                 mgpu::diag::info("[MGPU][OURS][NRS] create-time block: Color/Output on the work scratch, "
                                  "subrects at the work extent (step 2)");
             }
-            // R422: a pass's own tuning values. Reads its keys itself, and what the block holds for them before anything
-            // writes them. With no per-pass line: nothing is read, nothing is written.
-            mgpu::passvalues::arm(s.nr_params, s.nr_built, 0u, r422_group(s));
+            {   // R422: a pass's own tuning values. Reads its keys itself, and what the block holds for those values
+                // before anything writes them. With no per-pass line: nothing is read, nothing is written.
+                mgpu::passvalues::arm(s.nr_params, s.nr_built, 0u, r422_group(s));
+            }
             mgpu::residual::bind_create(s.nr_params);   // R316: no-op unless the module is on
             arm_sentinel_set();
             for (unsigned i = 0; i < s.nr_built; ++i)   // R350: nr_built (2 unless Passes=3 / 4), not the capacity
@@ -15644,7 +15662,7 @@ namespace
                 s.nr_preset_built[i] = r361_hint;
                 if (s.nr_preset_any)   // R349: the create-time hint, per feature
                     s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)r361_hint);
-                r422_before_create(s, i);   // R422: the pass's own values at create too (nothing without such a key)
+                r4_before_create(s, i);   // R422: the pass's own values at create too (nothing without the key)
                 const LARGE_INTEGER t0 = [] { LARGE_INTEGER v{}; QueryPerformanceCounter(&v); return v; }();
                 {
                     char am[200];
@@ -19199,6 +19217,12 @@ void ui_read(ui_state &out)
     out.skin_strength      = s.skin_strength;
     out.style              = s.style;
     out.auto_mask          = s.auto_mask;
+    out.pass2_own          = s.r441_on[1];   // R441
+    out.pass2_tone         = s.r441_want[1].tone;
+    out.pass2_structure    = s.r441_want[1].structure;
+    out.pass2_skin         = s.r441_want[1].skin;
+    out.pass2_style        = s.r441_want[1].style;
+    out.pass2_mask         = s.r441_want[1].automask;
 
     out.passes      = s.passes;
     out.max_passes  = s.nr_built;   // R350: the panel offers the passes that have a feature (2 unless Passes=3 / 4)
@@ -19601,6 +19625,88 @@ void ui_set_tuning_value(int which, float v)
         else if (which == 4) (void)ui_ini_write("AutoMask", (v != 0.0f) ? 1 : 0);
         (void)ui_ini_write("Tuning", 1);
     }
+}
+
+// R441: a pass's own tuning values from the panel (R422's module does the writing on the bridge thread; the panel
+// only hands it the request under cs, as R364's buttons do). The ini writes run after the lock scope (R342e).
+void ui_set_pass_own(unsigned pass, bool on)
+{
+    stream_state &s = str();
+    if (pass >= stream_state::MAX_PASSES) return;
+    mgpu::passvalues::own w;
+    bool persist = false;
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        s.r441_on[pass] = on;
+        if (on)
+        {   // its own copy of the group's five values, so the controls start where the group is
+            w.have = mgpu::passvalues::TONE | mgpu::passvalues::STRUCTURE | mgpu::passvalues::SKIN |
+                     mgpu::passvalues::STYLE | mgpu::passvalues::AUTOMASK;
+            w.tone = s.tone_strength; w.structure = s.structure_strength; w.skin = s.skin_strength;
+            w.style = s.style; w.automask = s.auto_mask;
+            s.tuning_on = true;   // the other passes keep the group's values the panel shows
+        }
+        s.r441_want[pass] = w;
+        s.r441_req_mask |= (1u << pass);
+        s.r441_rebuild_mask |= (1u << pass);
+        ++s.intensity_edits;
+        persist = on && (s.nrs_on || mgpu::t119::panel_persist());
+    }
+    if (persist)
+    {
+        char k[40];
+        snprintf(k, sizeof k, "ToneStrength%u", pass + 1u);      (void)ui_ini_write_float(k, w.tone);
+        snprintf(k, sizeof k, "StructureStrength%u", pass + 1u); (void)ui_ini_write_float(k, w.structure);
+        snprintf(k, sizeof k, "SkinStrength%u", pass + 1u);      (void)ui_ini_write_float(k, w.skin);
+        snprintf(k, sizeof k, "Style%u", pass + 1u);             (void)ui_ini_write_float(k, w.style);
+        snprintf(k, sizeof k, "AutoMask%u", pass + 1u);          (void)ui_ini_write(k, w.automask ? 1 : 0);
+        (void)ui_ini_write("Tuning", 1);
+    }
+}
+
+void ui_set_pass_value(unsigned pass, int which, float v, bool rebuild)
+{
+    stream_state &s = str();
+    if (pass >= stream_state::MAX_PASSES) return;
+    bool persist = false;
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        if (!s.r441_on[pass]) return;
+        mgpu::passvalues::own &w = s.r441_want[pass];
+        switch (which)
+        {
+        case 0: w.tone = v;      w.have |= mgpu::passvalues::TONE; break;
+        case 1: w.structure = v; w.have |= mgpu::passvalues::STRUCTURE; break;
+        case 2: w.skin = v;      w.have |= mgpu::passvalues::SKIN; break;
+        case 3: w.style = v;     w.have |= mgpu::passvalues::STYLE; break;
+        case 4: w.automask = (v != 0.0f); w.have |= mgpu::passvalues::AUTOMASK; break;
+        default: return;
+        }
+        s.r441_req_mask |= (1u << pass);
+        if (rebuild) s.r441_rebuild_mask |= (1u << pass);
+        s.tuning_on = true;
+        ++s.intensity_edits;
+        persist = s.nrs_on || mgpu::t119::panel_persist();
+    }
+    if (persist)
+    {
+        char k[40];
+        const char *stem = (which == 0) ? "ToneStrength" : (which == 1) ? "StructureStrength"
+                         : (which == 2) ? "SkinStrength" : (which == 3) ? "Style" : "AutoMask";
+        snprintf(k, sizeof k, "%s%u", stem, pass + 1u);
+        if (which == 4) (void)ui_ini_write(k, (v != 0.0f) ? 1 : 0); else (void)ui_ini_write_float(k, v);
+        (void)ui_ini_write("Tuning", 1);
+    }
+}
+
+void ui_pass_value_release(unsigned pass)
+{
+    stream_state &s = str();
+    if (pass >= stream_state::MAX_PASSES) return;
+    std::lock_guard<std::mutex> lk(s.cs);
+    if (!s.r441_on[pass]) return;
+    s.r441_req_mask |= (1u << pass);
+    s.r441_rebuild_mask |= (1u << pass);
 }
 
 // P8.0. Live from the panel. Nothing is created or destroyed - the texture
@@ -21172,15 +21278,6 @@ unsigned long long game_effects_frames()
 // must not re-pick a different buffer on its own after this - the ring is laid out.
 bool stream_producing() { return str().produced_a.load(std::memory_order_acquire) != 0ull; }
 
-// R436: what this arm's vector lane was laid out for (fmt 0: no vector lane). Game render thread, no lock: the three
-// are written at the arm on that thread (stream_on_finish_effects below) and stream_mvec_copy reads them the same way.
-void stream_mvec_lane(unsigned *w, unsigned *h, unsigned *fmt, bool *tail)
-{
-    const stream_state &s = str();
-    *w = s.mvec_w; *h = s.mvec_h; *fmt = (s.mvec_mode == 3) ? s.mvec_format : 0u;
-    *tail = (s.mvec2_off != 0);   // R436b: the copy at the tail of the frame exists on this arm (MVecBarrierSource=2)
-}
-
 void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                               unsigned long long rtv_handle,
                               unsigned long long depth_handle,
@@ -21307,23 +21404,6 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // (correct, the costlier route) until a new verdict on the new buffer, then the cheap route again.
     // The consumer's own compare stays as it was; this is the same re-open, issued where the change is
     // seen. Key absent / 1: mvec2_off is 0, one compare.
-    const bool r436_tail_now = g_r436_tail_in.exchange(false, std::memory_order_relaxed);   // R436e: this frame's word, or none
-    const bool r436_hold     = g_r436_hold_in.exchange(false, std::memory_order_relaxed);   // R436d / R436e
-    g_r436_tail.store(r436_tail_now, std::memory_order_relaxed);
-    mgpu::calibrator::set_vectors_in_pixels(r436_tail_now);   // R436f: the scale handed to the model with that texture is 1, 1
-    if (r436_tail_now && s.mvec2_off != 0 && mvec_handle != 0ull)
-    {   // R436b: see g_r436_tail. Run 1 of 2026-12-08: the window stayed open for a minute of gameplay with the
-        // DLSS-call copy refused on every frame (fmt 10 against a lane of fmt 34) - no vectors at all.
-        if (g_r315_phase.load(std::memory_order_relaxed) != R315_TAIL)
-        {
-            g_r315_phase.store(R315_TAIL, std::memory_order_relaxed);
-            mgpu::calibrator::set_eval_copy(0);
-            mgpu::diag::info("[MGPU][R436] the tail of the frame carries the vectors while the path-tracing vectors are in "
-                             "force: no copy at the DLSS call (it takes the buffer the game declares), no judge window.");
-        }
-        s.r315_judge_handle = mvec_handle;
-    }
-    else
     if (s.mvec2_off != 0 && mvec_handle != 0ull && s.r315_judge_handle != 0ull &&
         mvec_handle != s.r315_judge_handle && g_r315_phase.load(std::memory_order_relaxed) != R315_WINDOW)
     {
@@ -21333,6 +21413,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         s.r315_judged = 0; s.r315_same = 0; s.r315_window_at = 0;
         s.r315_prev_bits.clear(); s.r315_prev_diff = 0;
         s.r315_flat = 0;   // R326
+        if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444
         s.r315_judge_handle = mvec_handle;    // the verdict sets it again; no second re-open on the same change
         char rl[300];
         snprintf(rl, sizeof rl, "[MGPU][R324] JUDGE window re-opened at the producer: the published vector buffer changed "
@@ -21651,13 +21732,13 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             mgpu::diag::warn(nv);
             s.mvec_mode = 1;
         }
-        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED || r436_hold))
+        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED))
         {
             // R280j: while the virtual-target module is deciding WITH EVIDENCE (a four-channel
             // candidate is being written, no source yet), the hold does not count: the decision
             // is coming and is bounded by the module's own give-up. A title with no such
             // candidate, a contract title and D3D11 never set this - their hold is as before.
-            if (!g_mvec_x_deciding.load(std::memory_order_relaxed) && !r436_hold) ++s.mvec_arm_waits;
+            if (!g_mvec_x_deciding.load(std::memory_order_relaxed)) ++s.mvec_arm_waits;
             s.hold_lane = 2;                      // R146: live, this frame
             if (!s.mvec_arm_logged)
             {
@@ -21842,6 +21923,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 s.r315_window_at = 0; s.r315_judged = 0; s.r315_same = 0; s.r315_judge_handle = 0;
                 s.r315_prev_bits.clear(); s.r315_prev_diff = 0;   // R315b fix 4
                 s.r315_flat = 0;   // R326
+                if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444
                 for (unsigned q = 0; q < stream_state::RING; ++q) s.r315_both[q].store(0u, std::memory_order_relaxed);
                 mgpu::calibrator::set_eval_copy(1);   // R315b fix 3: the reference copy, at the DLSS call, from the first frame
                 mgpu::diag::info("[MGPU][R315] MVecBarrierSource=2: judge window open - the copy at the DLSS call delivers (the bytes "
@@ -24033,6 +24115,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
         }
         if (run_nr && !s.profile && s.sc_on != 0u && s.sc_read != nullptr && s.sc_prev != nullptr && !s.sc_done)   // R338
             r338_score_and_step(s);
+        if (run_nr && !s.profile && mgpu::mvv::active()) mgpu::mvv::collect();   // R440: the counters this list ran, into the wave
 
         if (got.magic != SEAL_MAGIC || got.seal_version != SEAL_VERSION)
         {
@@ -26244,9 +26327,29 @@ void stream_poll()
                 {
                     const unsigned R315_WINDOW_N = 24u;
                     const unsigned long long pub = s.mvec_pub_handle.load(std::memory_order_relaxed);
+                    // R442 (MVecTailGuard=1 only; one test without it): while the TAIL carries, R443's signature - the handed
+                    // vectors are not this frame's (the evaluate before still, this one every texel moving with a fifth leaving
+                    // the frame, consecutive game frames; seen 142 times at rest on Cyberpunk under path tracing, 2026-12-08) -
+                    // ends the tail at once: the DLSS-call copy carries from here, as a DIFFERENT verdict would have. The
+                    // periodic re-check stays, so a title whose tail is right gets it back after 18000 frames of evidence.
+                    if (s.r442_guard && g_r315_phase.load(std::memory_order_relaxed) == R315_TAIL)
+                    {
+                        unsigned long long r442_f = 0ull;
+                        if (mgpu::mvv::tail_suspect(r442_f))
+                        {
+                            ++s.r442_suspects;
+                            g_r315_phase.store(R315_EVALUATE, std::memory_order_relaxed);
+                            mgpu::calibrator::set_eval_copy(1);   // as the EVALUATE verdict does (R315b fix 3)
+                            s.r315_judge_handle = pub; s.r315_recheck_at = f + 18000ull; ++s.r315_decisions;
+                            char gl2[360];
+                            snprintf(gl2, sizeof gl2, "[MGPU][R442] TAIL GUARD at f=%llu: the vectors read at the tail of the frame were not this frame's "
+                                     "(R443 at game frame %llu) - the DLSS-CALL copy carries from here (verdict #%u, %u time(s) this arm). "
+                                     "Re-judged on gameplay frames in 18000 frames.", f, r442_f, s.r315_decisions, s.r442_suspects);
+                            mgpu::diag::warn(gl2);
+                        }
+                    }
                     const int ph = g_r315_phase.load(std::memory_order_relaxed);
                     if (ph != R315_WINDOW && pub != 0ull && s.r315_judge_handle != 0ull &&
-                        !g_r436_tail.load(std::memory_order_relaxed) &&   // R436b: no window while the path-tracing vectors are in force
                         (pub != s.r315_judge_handle || f >= s.r315_recheck_at))
                     {
                         g_r315_phase.store(R315_WINDOW, std::memory_order_relaxed);
@@ -26254,6 +26357,7 @@ void stream_poll()
                         s.r315_judged = 0; s.r315_same = 0; s.r315_window_at = f;
                         s.r315_prev_bits.clear(); s.r315_prev_diff = 0;   // R315b fix 4
                         s.r315_flat = 0;   // R326
+                        if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444
                         char wl[260];
                         snprintf(wl, sizeof wl, "[MGPU][R315] JUDGE window re-opened at f=%llu (%s): the DLSS-call copy delivers until the verdict.",
                                  f, pub != s.r315_judge_handle ? "the published vector buffer changed" : "periodic re-check");
@@ -26340,7 +26444,23 @@ void stream_poll()
                             // R326: no motion in the field -> not a judged frame. The window stays open and the
                             // DLSS-call copy keeps delivering until 24 frames WITH motion have been compared.
                             const bool flat = (tb != 0u && n != 0ull && flat_same * 100ull >= n * 99ull);
-                            if (flat)
+                            // R442 (MVecTailGuard=1 only): a frame without depth, or one the game's own upscaler did not run on
+                            // (R323's fact when HistoryGate stamps it; -1 = not known, passes), is a menu or a load screen: the two
+                            // copies agree there for nothing. Not counted; the DLSS-call copy keeps delivering.
+                            const bool r442_ungated = s.r442_guard &&
+                                                      !(depth_here && (int)s.slot_dlss[slot].load(std::memory_order_acquire) != 0);
+                            if (r442_ungated)
+                            {
+                                ++s.r442_ungated;
+                                if (s.r442_ungated == 1u || s.r442_ungated == 300u || s.r442_ungated == 3000u)
+                                {
+                                    char ug[220];
+                                    snprintf(ug, sizeof ug, "[MGPU][R442] JUDGE: frame f=%llu not counted - no depth or no DLSS from the game on it (a menu, "
+                                             "a load). %u such frame(s) this window; the DLSS-call copy delivers until 24 gameplay frames are judged.", f, s.r442_ungated);
+                                    mgpu::diag::info(ug);
+                                }
+                            }
+                            else if (flat)
                             {
                                 ++s.r315_flat;
                                 if (s.r315_flat == 1u || s.r315_flat == 100u || s.r315_flat == 1000u)
@@ -26356,6 +26476,12 @@ void stream_poll()
                             else
                             {
                             ++s.r315_judged;
+                            if (s.r442_guard)
+                            {   // R444: the stop after a wild move (R440's reading), and how many judged frames came after it
+                                const unsigned long long r444_sf = mgpu::mvv::last_stop_frame();
+                                if (r444_sf != 0ull && r444_sf >= s.r315_window_at && r444_sf > s.r444_stop_f) { s.r444_stop_f = r444_sf; s.r444_after = 0u; }
+                                if (s.r444_stop_f != 0ull && f > s.r444_stop_f) ++s.r444_after;
+                            }
                             // R315b fix 4. same = identical, OR a small (< 1%) FIXED set: >= 90% of this frame's differing
                             // samples were differing in the previous judged frame too (a deterministic write to a fixed
                             // region after DLSS - a HUD / weapon mask - not stale motion, which moves with the scene).
@@ -26377,17 +26503,39 @@ void stream_poll()
                                          gx0, gx1, gy0, gy1, n ? 100.0 * (double)flat_same / (double)n : 0.0, s.r315_flat);
                                 mgpu::diag::info(jl);
                             }
-                            if (s.r315_judged >= R315_WINDOW_N)
+                            // R444 (MVecTailGuard=1 only): a verdict for the TAIL is not given until the judge has compared 6 frames
+                            // after a stop that followed a wild move - the frames where the tail held other content in every run
+                            // (A, B, E: the first such stop, one frame after it). Until then the window stays open, the counts
+                            // keep running over every judged frame, and the DLSS-call copy delivers. A verdict against the tail is
+                            // given at 24 frames as before. Without R440's reading (MVecValidate off) there is no stop to wait for:
+                            // the 0.6.0 verdict at 24 frames.
+                            const unsigned r444_den = s.r442_guard ? s.r315_judged : R315_WINDOW_N;
+                            const bool r444_tail = (s.r315_same * 10u >= r444_den * 9u);
+                            const bool r444_hold = s.r442_guard && r444_tail && s.r315_judged >= R315_WINDOW_N &&
+                                                   mgpu::mvv::active() && s.r444_after < 6u;
+                            if (r444_hold && !s.r444_said)
                             {
-                                const bool tail_ok = (s.r315_same * 10u >= R315_WINDOW_N * 9u);
+                                s.r444_said = true;
+                                char hl[360];
+                                snprintf(hl, sizeof hl, "[MGPU][R444] VERDICT HELD at f=%llu: %u of %u judged frames identical, but no stop after a wild "
+                                                        "move has been judged yet (that is where the tail held other content in every run). The DLSS-call "
+                                                        "copy carries, the judge keeps counting; the verdict comes 6 judged frames after such a stop.",
+                                         f, s.r315_same, s.r315_judged);
+                                mgpu::diag::info(hl);
+                            }
+                            if (s.r315_judged >= R315_WINDOW_N && !r444_hold)
+                            {
+                                const bool tail_ok = r444_tail;
+                                if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444: per window
                                 g_r315_phase.store(tail_ok ? R315_TAIL : R315_EVALUATE, std::memory_order_relaxed);
                                 mgpu::calibrator::set_eval_copy(tail_ok ? 0 : 1);   // R315b fix 3: the DLSS-call copy stops only when the tail carries
                                 s.r315_judge_handle = pub; s.r315_recheck_at = f + 18000ull; ++s.r315_decisions;
+                                s.r442_ungated = 0u;   // R442: the count is per window
                                 char dl[420];
                                 snprintf(dl, sizeof dl,
                                          "[MGPU][R315] VERDICT #%u at f=%llu: %u of %u judged frames byte-identical between the copy at the DLSS "
                                          "call and the tail of the frame -> %s. Re-judged if the published buffer changes, and every 18000 frames.",
-                                         s.r315_decisions, f, s.r315_same, R315_WINDOW_N,
+                                         s.r315_decisions, f, s.r315_same, r444_den,
                                          tail_ok ? "the TAIL carries the vectors from here (the DLSS-call copy and its two barriers stop)"
                                                  : "the DLSS-CALL copy carries, as today (the tail is not what DLSS consumed on this title)");
                                 mgpu::diag::info(dl);
@@ -26959,6 +27107,49 @@ void stream_poll()
                         if (m & (1u << i)) r363_recreate_pass(s, i, r361_eff_preset(s, i, s.passes), "panel");
                 }
                 if (!s.nrs_live && s.nrs_park_n != 0u) nrs_tick_retired(s);   // R361: free parked handles (NRScale ticks its own)
+                if (s.r441_req_mask != 0u)                          // R441: the panel's own values for a pass (R422)
+                {
+                    const unsigned m = s.r441_req_mask, rb = s.r441_rebuild_mask;
+                    s.r441_req_mask = 0u; s.r441_rebuild_mask = 0u;
+                    for (unsigned i = 0; i < s.nr_built && i < stream_state::MAX_PASSES; ++i)
+                    {
+                        if (!(m & (1u << i))) continue;
+                        mgpu::passvalues::set(i, s.r441_want[i]);   // written before every evaluate of pass i from here on
+                        if (rb & (1u << i))
+                        {
+                            char pl[300];
+                            const mgpu::passvalues::own &w = s.r441_want[i];
+                            snprintf(pl, sizeof pl, "[MGPU][R441] pass %u %s: tone %.2f structure %.2f skin %.2f style %.0f automask %u - the pass is rebuilt so the model reads them at create as well as at the evaluate.",
+                                     i + 1u, (w.have != 0u) ? "has its own values" : "takes the group's values again",
+                                     w.tone, w.structure, w.skin, w.style, w.automask ? 1u : 0u);
+                            mgpu::diag::info(pl);
+                            r363_recreate_pass(s, i, r361_eff_preset(s, i, s.passes), "panel: pass values", true);
+                        }
+                    }
+                }
+                // R440 (MVecValidate=1|2|3 only; one relaxed load without it): the picked game frame, its vectors as the
+                // lane holds them and the scale the model is about to be handed, tested texel by texel against the game
+                // frame evaluated before. On the plain full-frame shape only, and only when the game's own buffer is what
+                // the model would be handed (not a chained field). What comes back is handed in place of the lane's texture:
+                // same size, same units, same subrect, format R16G16_FLOAT; null = as before.
+                ID3D12Resource *r440_tex = nullptr;
+                if (mgpu::mvv::active())
+                {
+                    const unsigned r440_why = (s.profile ? 1u : 0u) | (s.sr_ready ? 2u : 0u) | ((vr_c || vr_wh) ? 4u : 0u) |
+                                              ((p1f_on || p2f_on || s.p2r_on) ? 8u : 0u) | ((ew != s.width || eh != s.height) ? 16u : 0u);
+                    if (r440_why != 0u) mgpu::mvv::shape_skip(r440_why);
+                    else if (mvec_here && !cv_nr_on)
+                    {
+                        float r440_sx = s.mvec_scale_x, r440_sy = s.mvec_scale_y;
+                        mgpu::calibrator::override_scale(r440_sx, r440_sy);   // R105: the same scale the bind below hands
+                        mgpu::mvv::pre_frame r440_f;
+                        r440_f.game = s.tex_in[ii]; r440_f.mv = s.tex_mvec_r[ii];
+                        r440_f.sx = r440_sx * mv_el_frame; r440_f.sy = r440_sy * mv_el_frame;
+                        r440_f.elapsed = (unsigned)mv_elapsed; r440_f.parity = ii; r440_f.f = gnow;
+                        r440_f.dlss = ((int)s.slot_dlss[slot].load(std::memory_order_acquire) != 0);
+                        r440_tex = mgpu::mvv::pre(s.nl, r440_f);
+                    }
+                }
                 for (unsigned pi = 0; pi < npass; ++pi)
                 {
                     if (s.nr_handle[pi] == nullptr) break;   // R361: only after a failed recreate (nr_ok is already false for the next frame)
@@ -27134,7 +27325,7 @@ void stream_poll()
                         // R217: the chained field on a late frame, in place of
                         // R87's multiply - not for a strip's own count.
                         const bool cv_here = cv_nr_on && !own_el;
-                        s.nr_params->Set("DLSSNR.MVec", cv_here ? s.cv_out : s.tex_mvec_r[ii]);
+                        s.nr_params->Set("DLSSNR.MVec", cv_here ? s.cv_out : ((r440_tex != nullptr) ? r440_tex : s.tex_mvec_r[ii]));   // R440: the validated copy when the module hands one
                         // R87: scaled by the frames that actually elapsed. With
                         // a consumer that never falls behind this multiplies by
                         // 1.0 and the evaluate is byte-identical to R83's.
@@ -27290,8 +27481,7 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.Style",                  s.style);
                         s.nr_params->Set("DLSSNR.UseAutoMask", s.auto_mask ? 1u : 0u);
                     }
-                    mgpu::passvalues::ui_take(s.nr_params, s.tuning_on);   // R437: the panel's box for a pass's own skin (one relaxed load unless it asked)
-                    if (mgpu::passvalues::any())   // R422: this pass's own values (SkinStrength2 etc.) after the group's, before the Set. lines
+                    if (mgpu::passvalues::any())   // R422: this pass's own values (ToneStrength2 etc.) after the group's, before the Set. lines
                         mgpu::passvalues::write(s.nr_params, pi, r422_group(s));
                     // P6.2: whatever the ini named, verbatim, before every
                     // evaluate. Applied AFTER Intensity so a Set.DLSSNR.Intensity
@@ -28076,6 +28266,10 @@ void stream_poll()
                 }
 
                 if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+
+                // R440: the wave's neural side - the final picture of this frame against the one before, on the texels the
+                // test classed. Nothing happens unless pre() ran this frame. The output rests in UNORDERED_ACCESS and is left so.
+                if (mgpu::mvv::active() && final_pass_ok && !cv_ran && s.nr_final != nullptr) mgpu::mvv::post(s.nl, s.nr_final, ii);
 
                 // ---- the readback probe's per-frame hook -------------------------
                 // Runs in EVERY configuration, not just ours: collect the pair recorded

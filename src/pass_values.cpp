@@ -27,14 +27,6 @@ own g_own[MAX_PASSES];
 own g_base;                         // the block's own values, read at arm before any write (have = those that could be read)
 unsigned g_sticky = 0u;             // written although no pass has its own (asked at arm, or a pass gave it up)
 
-// R437 (0.6.1), the panel's door: a pass's own skin strength. One word per pass, written by the panel's thread and
-// read by the bridge thread: bit 31 the panel has asked at all this session, bit 30 the pass has its own, bits 0..15
-// the value x 1000. g_shown_skin is what is in force, for the panel to draw (bit 30 and the value).
-std::atomic<unsigned> g_ui_skin[MAX_PASSES];
-std::atomic<unsigned> g_shown_skin[MAX_PASSES];
-std::atomic<bool> g_ui_new{false};   // an ask the bridge thread has not taken yet
-const unsigned UI_ASKED = 0x80000000u, UI_OWN = 0x40000000u, UI_VALUE = 0xFFFFu;
-
 void refresh_keys()
 {
     unsigned k = g_sticky;
@@ -48,32 +40,6 @@ void reset_all()
     for (unsigned i = 0; i < MAX_PASSES; ++i) g_own[i] = own{};
     g_base = own{};
     g_sticky = 0u;
-}
-
-// R437. Bridge thread. What is in force, for the panel.
-void show()
-{
-    for (unsigned i = 0; i < MAX_PASSES; ++i)
-        g_shown_skin[i].store((g_own[i].have & SKIN) ? (UI_OWN | ((unsigned)(g_own[i].skin * 1000.0f + 0.5f) & UI_VALUE)) : 0u,
-                              std::memory_order_relaxed);
-}
-
-// R437. Bridge thread. What the panel asked this session, over the values of this arm (it outranks the file).
-// A pass that gives its own up after it was written: the value keeps being written, with what the rule says.
-void ui_apply()
-{
-    for (unsigned i = 0; i < MAX_PASSES; ++i)
-    {
-        const unsigned a = g_ui_skin[i].load(std::memory_order_relaxed);
-        if ((a & UI_ASKED) == 0u) continue;
-        own &o = g_own[i];
-        if (a & UI_OWN) { o.have |= SKIN; o.skin = (float)(a & UI_VALUE) / 1000.0f; }
-        else if (o.have & SKIN)
-        {
-            o.have &= ~SKIN;
-            if (g_keys.load(std::memory_order_relaxed) & SKIN) g_sticky |= SKIN;
-        }
-    }
 }
 
 // ---- the keys, from mgpu.ini beside the module (the residual.cpp reader, same rules) ----
@@ -150,10 +116,9 @@ void arm(NVSDK_NGX_Parameter *p, unsigned built, unsigned more, const group &g)
     reset_all();
     read_keys();
     g_sticky = more & (TONE | STRUCTURE | SKIN | STYLE | AUTOMASK);
-    ui_apply();   // R437: nothing unless the panel's box was used this session
     unsigned keys = g_sticky;
     for (unsigned i = 0; i < MAX_PASSES; ++i) keys |= g_own[i].have;
-    if (keys == 0u || p == nullptr) { reset_all(); show(); return; }   // nothing to write: no Get, no line
+    if (keys == 0u || p == nullptr) { reset_all(); return; }   // nothing to write: no Get, no line
 
     // what the block holds for the values about to be written, before anything writes them
     float f = 0.0f; unsigned int u = 0u;
@@ -196,7 +161,6 @@ void arm(NVSDK_NGX_Parameter *p, unsigned built, unsigned more, const group &g)
                      "other, not with a launch that has no such line.", miss);
         mgpu::diag::info(l);
     }
-    show();   // R437
 }
 
 bool any()
@@ -232,55 +196,5 @@ void set(unsigned pi, const own &v)
 void release()
 {
     reset_all();
-    show();   // R437
-}
-
-// ---- R437 (0.6.1): the panel's door for a pass's own skin strength ----
-void ui_skin_ask(unsigned pi, bool own_value, float v)
-{
-    if (pi >= MAX_PASSES) return;
-    if (!(v >= 0.0f)) v = 0.0f;
-    if (v > 2.0f) v = 2.0f;
-    g_ui_skin[pi].store(UI_ASKED | (own_value ? UI_OWN : 0u) | ((unsigned)(v * 1000.0f + 0.5f) & UI_VALUE),
-                        std::memory_order_relaxed);
-    g_ui_new.store(true, std::memory_order_release);
-}
-
-bool ui_skin_shown(unsigned pi, float *v)
-{
-    if (pi >= MAX_PASSES) { if (v != nullptr) *v = 1.0f; return false; }
-    unsigned a = g_ui_skin[pi].load(std::memory_order_relaxed);
-    if ((a & UI_ASKED) == 0u) a = g_shown_skin[pi].load(std::memory_order_relaxed);
-    if (v != nullptr) *v = (a == 0u) ? 1.0f : (float)(a & UI_VALUE) / 1000.0f;   // never asked, no line: x1
-    return (a & UI_OWN) != 0u;
-}
-
-void ui_take(NVSDK_NGX_Parameter *p, bool group_on)
-{
-    if (!g_ui_new.load(std::memory_order_relaxed)) return;
-    g_ui_new.store(false, std::memory_order_relaxed);
-    unsigned was = 0u;
-    for (unsigned i = 0; i < MAX_PASSES; ++i) if (g_own[i].have & SKIN) was |= 1u << i;
-    // Skin has not been written by anything in this arm (no pass had its own, the group is off): what the block
-    // holds is its own value. Read before the first write, as the arm does.
-    if (!group_on && p != nullptr && (g_keys.load(std::memory_order_relaxed) & SKIN) == 0u && (g_base.have & SKIN) == 0u)
-    {
-        float f = 0.0f;
-        if (p->Get("DLSSNR.SkinStructureStrength", &f) == NVSDK_NGX_Result_Success) { g_base.have |= SKIN; g_base.skin = f; }
-    }
-    ui_apply();
-    refresh_keys();
-    show();
-    for (unsigned i = 0; i < MAX_PASSES; ++i)   // said when a pass takes or gives up its own, not at every move of the slider
-    {
-        const bool a = ((was >> i) & 1u) != 0u, b = (g_own[i].have & SKIN) != 0u;
-        if (a == b) continue;
-        char l[220];
-        if (b) snprintf(l, sizeof l, "[MGPU][R437] panel: pass %u has its own skin strength (%.2f); the other passes keep theirs.",
-                        i + 1u, (double)g_own[i].skin);
-        else   snprintf(l, sizeof l, "[MGPU][R437] panel: pass %u gave its own skin strength up; it takes what the other passes take.",
-                        i + 1u);
-        mgpu::diag::info(l);
-    }
 }
 }

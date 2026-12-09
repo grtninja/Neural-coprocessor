@@ -33,7 +33,6 @@
 //   - Holds no gpu1_context type. gpu1_context hands it the block, the pass index and the group's
 //     values as they are at that moment (the panel moves them live).
 //   - Bridge thread only: the arm, the three CreateFeature sites, every evaluate, the calibrator's step.
-//     (R437: the panel's two calls at the end of this file are the exception - atomics, any thread.)
 //   - Written right after the group's own Sets and before the Set.<key> lines, so a Set.DLSSNR.<key>
 //     line in mgpu.ini still wins.
 //   - OFF COSTS: one file read at arm, then one relaxed load per call site.
@@ -109,13 +108,4 @@ own get(unsigned pi);
 void set(unsigned pi, const own &v);
 
 void release();
-
-// R437 (0.6.1), the panel's door: pass `pi`'s own skin strength, without a line in mgpu.ini.
-//   ui_skin_ask    any thread; atomics only. own_value false: the pass gives its own up. Kept for the session:
-//                  it outranks SkinStrength<N> at every arm. Not written to mgpu.ini.
-//   ui_skin_shown  any thread. true: the pass has its own (asked, or from the file); *v its value (1.0 if none yet).
-//   ui_take        bridge thread, before the write at every evaluate: one relaxed load unless the panel asked.
-void ui_skin_ask(unsigned pi, bool own_value, float v);
-bool ui_skin_shown(unsigned pi, float *v);
-void ui_take(NVSDK_NGX_Parameter *p, bool group_on);
 }

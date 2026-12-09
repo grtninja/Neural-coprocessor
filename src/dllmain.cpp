@@ -127,8 +127,6 @@
 #include "tex_census.hpp"     // R279: TexCensus=1 instrument, off by default (removable)    // R253: what a D3D11 title exposes for vectors, off unless MVecCensus=1 (section 13)
 #include "calibrator.hpp"
 #include "probe.hpp"
-#include "pass_values.hpp"  // R437: the panel's box for pass 2's own skin strength
-#include "pt_vectors.hpp"   // R436: path-tracing vectors. Off unless PTVectors=1
 #include "sl_probe.hpp"   // SL1
 #include "fg_gpu1.hpp"    // R392: the panel's live switches of the frame-generation discovery keys (ui_get / ui_set)
 #include "sl_camera.hpp"  // R379: the game's camera block for frame generation from slSetConstants, off unless FGCamera=1
@@ -668,7 +666,6 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
             if (!mgpu::altngx::wanted())
                 mgpu::calibrator::install(mgpu::probe::calib_mode());
             mgpu::calibrator::set_jitter_mode(mgpu::probe::jitter_mode());
-            mgpu::ptvec::init();   // R436: its own key (PTVectors); absent = off
 
             // R106. The SAME transport hook the probe uses - one copy path,
             // two possible triggers, so the two can be compared directly
@@ -1325,14 +1322,6 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
     float skin = st.skin_strength;
     if (ImGui::SliderFloat("skin", &skin, 0.0f, 2.0f, "%.2f"))
         mgpu::gpu1::ui_set_tuning_value(2, skin);
-    if (st.max_passes >= 2u)   // R437: pass 2 with its own skin strength, apart from the slider above (atomics; no lock here)
-    {
-        float skin2 = 1.0f;
-        bool own2 = mgpu::passvalues::ui_skin_shown(1u, &skin2);
-        if (ImGui::Checkbox("pass 2: its own skin", &own2)) mgpu::passvalues::ui_skin_ask(1u, own2, skin2);
-        if (own2 && ImGui::SliderFloat("skin, pass 2", &skin2, 0.0f, 2.0f, "%.2f"))
-            mgpu::passvalues::ui_skin_ask(1u, true, skin2);
-    }
     bool mask = st.auto_mask;
     if (ImGui::Checkbox("auto mask", &mask))
         mgpu::gpu1::ui_set_tuning_value(4, mask ? 1.0f : 0.0f);
@@ -1346,6 +1335,39 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
         if (ImGui::SmallButton("reset")) mgpu::gpu1::ui_set_tuning(false);
     }
     ImGui::TextDisabled("Washed or flat colour? Take tone down - 0.00 fixed it on the dev rig.");
+
+    // R441: pass 2's own values (R422). Off: pass 2 takes the group's values above.
+    if (st.max_passes >= 2u)
+    {
+        ImGui::SeparatorText("Pass 2");
+        bool p2own = st.pass2_own;
+        if (ImGui::Checkbox("pass 2: its own values", &p2own)) mgpu::gpu1::ui_set_pass_own(1u, p2own);
+        if (st.pass2_own)
+        {
+            int p2s = (int)(st.pass2_style + 0.5f);
+            ImGui::TextUnformatted("style");
+            ImGui::SameLine();
+            if (ImGui::RadioButton("A##p2", &p2s, 0)) mgpu::gpu1::ui_set_pass_value(1u, 3, 0.0f, true);
+            ImGui::SameLine();
+            if (ImGui::RadioButton("B##p2", &p2s, 1)) mgpu::gpu1::ui_set_pass_value(1u, 3, 1.0f, true);
+            ImGui::SameLine();
+            if (ImGui::RadioButton("C##p2", &p2s, 2)) mgpu::gpu1::ui_set_pass_value(1u, 3, 2.0f, true);
+            float p2v = st.pass2_tone;
+            if (ImGui::SliderFloat("tone##p2", &p2v, 0.0f, 2.0f, "%.2f")) mgpu::gpu1::ui_set_pass_value(1u, 0, p2v, false);
+            if (ImGui::IsItemDeactivatedAfterEdit()) mgpu::gpu1::ui_pass_value_release(1u);
+            p2v = st.pass2_structure;
+            if (ImGui::SliderFloat("structure##p2", &p2v, 0.0f, 2.0f, "%.2f")) mgpu::gpu1::ui_set_pass_value(1u, 1, p2v, false);
+            if (ImGui::IsItemDeactivatedAfterEdit()) mgpu::gpu1::ui_pass_value_release(1u);
+            p2v = st.pass2_skin;
+            if (ImGui::SliderFloat("skin##p2", &p2v, 0.0f, 2.0f, "%.2f")) mgpu::gpu1::ui_set_pass_value(1u, 2, p2v, false);
+            if (ImGui::IsItemDeactivatedAfterEdit()) mgpu::gpu1::ui_pass_value_release(1u);
+            bool p2m = st.pass2_mask;
+            if (ImGui::Checkbox("auto mask##p2", &p2m)) mgpu::gpu1::ui_set_pass_value(1u, 4, p2m ? 1.0f : 0.0f, true);
+            ImGui::TextDisabled("Pass 2 is rebuilt when a control is released. Pass 1 keeps the group's values above.");
+        }
+        else
+            ImGui::TextDisabled("Off: pass 2 takes the group's values above.");
+    }
 
     // ---- Passes ----
     ImGui::SeparatorText("Passes");
@@ -1554,11 +1576,9 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
                 mgpu::gpu1::ui_set_passes(2u);
                 (void)mgpu::gpu1::ui_ini_write_word("Passes", "2");
                 r411_apply(1, 0, 0, 1, 1, 1, 0, (st.max_passes >= 2u) ? 2u : 1u);   // a one-pass build stays x1
-                mgpu::ptvec::button();   // R436: path tracing was turned on after the arm - Ray Reconstruction's two-channel vectors from now
             }
             ImGui::SameLine();
             ImGui::TextDisabled("Path tracing at x1 flickers slightly.");
-            if (const char *r436_t = mgpu::ptvec::status()) ImGui::TextDisabled("%s", r436_t);   // R436: nothing unless PTVectors=1 and Ray Reconstruction runs
             if (st.armed && st.nr_ok)
             {   // R416: what runs now, one line
                 unsigned va = 0, vb = 0, vc = 0, vd = 0;
@@ -4023,20 +4043,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                             mgpu::calibrator::table ct;
                             if (mgpu::calibrator::read(ct) &&
                                 (ct.have & mgpu::calibrator::KEY_MVEC) != 0u)
-                            {
-                                // R436 (PTVectors=1 only; else 0 and the line below is the old one): with the game's
-                                // Ray Reconstruction feature running, its own two-channel copy of the game's vectors
-                                // (pt_vectors.hpp), in place of the four-channel buffer the game declares.
-                                const bool r436_low = (ct.mv_low_res != 0u);
-                                unsigned r436_lw = 0u, r436_lh = 0u, r436_lf = 0u; bool r436_tail = false;
-                                mgpu::gpu1::stream_mvec_lane(&r436_lw, &r436_lh, &r436_lf, &r436_tail);
-                                const unsigned long long r436 = mgpu::ptvec::source(mgpu::gpu1::stream_producing(),
-                                    r436_low ? ct.render_w : ct.display_w, r436_low ? ct.render_h : ct.display_h,
-                                    r436_lw, r436_lh, r436_lf, r436_tail);
-                                mgpu::gpu1::set_mvec_tail_only(r436 != 0ull);   // R436b: then the tail of the frame carries them
-                                mgpu::gpu1::set_mvec_arm_hold(mgpu::ptvec::hold());   // R436d: the arm waits for the texture, a few seconds at most
-                                mgpu::probe::set_mvec_override(r436 != 0ull ? r436 : ct.mvec);
-                            }
+                                mgpu::probe::set_mvec_override(ct.mvec);
                         }
                     }
                     // R315 (MVecBarrierSource=1 only): the probe's fire count to gpu1 for its [R315] line.
